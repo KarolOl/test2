@@ -3,9 +3,18 @@ import lombok.extern.slf4j.Slf4j;
 import org.hibernate.search.mapper.orm.Search;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -41,67 +50,103 @@ public class OutboxEventService {
         this.entityManager = entityManager;
 
         this.transactionTemplate = new TransactionTemplate(transactionManager);
-        this.transactionTemplate.setPropagationBehavior(
-                TransactionDefinition.PROPAGATION_REQUIRES_NEW
-        );
     }
 
-    public List<UUID> findOutboxEventIds(Collection<String> classNames) {
+    @FunctionalInterface
+    public interface ReindexTask {
+        // Wait for completion and throw on any indexing failure.
+        void run() throws InterruptedException;
+    }
+
+    /**
+     * Single tenant, full rebuild of the specified types only.
+     * Call through the Spring proxy, e.g.
+     * service.reindexAndClean(classNames, () -> massIndexer.startAndWait());
+     * The task must also check failures reported through the failure handler.
+     */
+    @Transactional(propagation = Propagation.NEVER)
+    public long reindexAndClean(Collection<String> classNames, ReindexTask reindex)
+            throws IOException, InterruptedException {
+        Objects.requireNonNull(reindex);
         if (classNames == null || classNames.isEmpty()) {
-            return List.of();
+            throw new IllegalArgumentException("Specify the types to reindex");
         }
 
-        Set<String> entityNames = resolveEntityNames(classNames);
-
-        return entityManager.createQuery(FIND_EVENTS_QUERY, UUID.class)
-                .setParameter("entityNames", entityNames)
-                .getResultList();
+        Set<String> names = resolveEntityNames(classNames);
+        try (Snapshot snapshot = new Snapshot(Files.createTempFile("outbox-", ".bin"))) {
+            long count = writeSnapshot(snapshot.path(), names);
+            log.info("Captured {} outbox IDs before reindexing", count);
+            reindex.run();
+            return deleteOutboxEvents(snapshot.path(), count);
+        }
     }
 
-    public long deleteOutboxEvents(List<UUID> eventIds) {
-        if (eventIds == null || eventIds.isEmpty()) {
-            return 0;
-        }
+    // Page by the database's UUID ordering. Never use an offset on a changing queue.
+    private long writeSnapshot(Path path, Set<String> names) throws IOException {
+        long count = 0;
+        UUID cursor = null;
+        try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(path)))) {
+            while (true) {
+                String hql = FIND_EVENTS_QUERY
+                        + (cursor == null ? "" : " and e.id > :cursor")
+                        + " order by e.id";
+                var query = entityManager.createQuery(hql, UUID.class)
+                        .setParameter("entityNames", names)
+                        .setMaxResults(BATCH_SIZE);
+                if (cursor != null) {
+                    query.setParameter("cursor", cursor);
+                }
 
+                List<UUID> page = query.getResultList();
+                for (UUID id : page) {
+                    out.writeLong(id.getMostSignificantBits());
+                    out.writeLong(id.getLeastSignificantBits());
+                }
+                count += page.size();
+                if (page.size() < BATCH_SIZE) {
+                    return count;
+                }
+                cursor = page.get(page.size() - 1);
+            }
+        }
+    }
+
+    private long deleteOutboxEvents(Path path, long total) throws IOException {
         long startTime = System.nanoTime();
         long deleted = 0;
-        int total = eventIds.size();
+        List<UUID> batch = new ArrayList<>(BATCH_SIZE);
+        try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
+            for (long processed = 0; processed < total; ) {
+                batch.clear();
+                int size = (int) Math.min(BATCH_SIZE, total - processed);
+                for (int i = 0; i < size; i++) {
+                    batch.add(new UUID(in.readLong(), in.readLong()));
+                }
 
-        log.info("Starting deletion of {} outbox events", total);
+                deleted += Objects.requireNonNull(transactionTemplate.execute(status ->
+                        entityManager.createQuery(DELETE_EVENTS_QUERY)
+                                .setParameter("ids", batch)
+                                .executeUpdate()
+                ));
 
-        for (int i = 0; i < total; i += BATCH_SIZE) {
-
-            int end = Math.min(i + BATCH_SIZE, total);
-            List<UUID> batch = eventIds.subList(i, end);
-
-            int batchDeleted = Objects.requireNonNull(
-                    transactionTemplate.execute(status ->
-                            entityManager.createQuery(DELETE_EVENTS_QUERY)
-                                    .setParameter("ids", batch)
-                                    .executeUpdate()
-                    )
-            );
-
-            deleted += batchDeleted;
-
-            if (end % 100_000 == 0 || end == total) {
-                log.info(
-                        "Outbox cleanup progress: {}/{} ({}%), deleted: {}",
-                        end,
-                        total,
-                        end * 100L / total,
-                        deleted
-                );
+                processed += size;
+                if (processed % 100_000 == 0 || processed == total) {
+                    log.info("Outbox cleanup: {}/{} IDs processed, {} deleted",
+                            processed, total, deleted);
+                }
             }
         }
 
-        long elapsed = TimeUnit.NANOSECONDS.toMillis(
-                System.nanoTime() - startTime
-        );
-
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTime);
         log.info("Deleted {} outbox events in {} ms", deleted, elapsed);
-
         return deleted;
+    }
+
+    private record Snapshot(Path path) implements AutoCloseable {
+        @Override
+        public void close() throws IOException {
+            Files.deleteIfExists(path);
+        }
     }
 
     private Set<String> resolveEntityNames(Collection<String> classNames) {
